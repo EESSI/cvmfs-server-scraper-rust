@@ -12,7 +12,7 @@ The suite uses `rstest` named `#[case::name(...)]` cases for input matrices and 
 
 ## Disposable CVMFS integration tests
 
-The **CVMFS testbed** workflow runs on pull requests, pushes to `main`, and manual dispatch. It uses [cvmfs-testbed](https://github.com/terjekv/cvmfs-testbed), pinned to commit `0d67397762932c3e8e15a5b824605bd6715a0daf`, with CVMFS 2.14.1 on an `ubuntu-24.04` Docker runner. It needs no repository secrets or public CVMFS servers. Image and package downloads still require network access, and the publisher requires privileged containers. Pinning the harness does not pin every image digest or Ubuntu package.
+The **CVMFS testbed** workflow runs on pull requests, pushes to `main`, and manual dispatch. It uses [cvmfs-testbed](https://github.com/terjekv/cvmfs-testbed), pinned to commit `0d67397762932c3e8e15a5b824605bd6715a0daf`, with CVMFS 2.14.2 on an `ubuntu-24.04` Docker runner. It needs no repository secrets or public CVMFS servers. Image and package downloads still require network access, and the publisher requires privileged containers. Pinning the harness does not pin every image digest or Ubuntu package.
 
 The 17 cases in `tests/testbed.rs` exercise this crate against the native publisher, local-storage replica, and S3-backed replica:
 
@@ -32,7 +32,7 @@ To run locally, start a **disposable** deployment using the pinned harness (Dock
 # Set this to your checkout of terjekv/cvmfs-testbed at the pinned commit above.
 export PATH="/path/to/cvmfs-testbed/bin:$PATH"
 export CVMFS_TESTBED_STATE="$(mktemp -d)/state"
-cvmfs-testbed up --runtime docker --cvmfs-version 2.14.1
+cvmfs-testbed up --runtime docker --cvmfs-version 2.14.2
 cargo test --locked --test testbed -- --ignored --test-threads=1 --nocapture
 # Also collect diagnostics and tear down if setup or tests fail.
 cvmfs-testbed logs --output target/testbed-logs
@@ -74,7 +74,7 @@ Tests run serially with at most four in-flight HTTP requests per scraper, a 100-
 
 ```sh
 rustup component add llvm-tools-preview --toolchain stable
-cargo +stable install cargo-llvm-cov --version 0.9.1 --locked
+cargo +stable install cargo-llvm-cov --version 0.9.4 --locked
 mkdir -p target/llvm-cov
 cargo +stable llvm-cov --locked --all-targets --lcov --output-path target/llvm-cov/lcov.info
 cargo +stable llvm-cov report --show-missing-lines

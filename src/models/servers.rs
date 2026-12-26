@@ -5,9 +5,9 @@ use crate::{
     CVMFSScraperError, ConfigurationError, ContactMetadata, GenericError, GeoapiOrdering,
     GeoapiOutcome, GeoapiProbe, GeoapiServerQuery, GeoapiSkipReason, Hostname, Manifest,
     ReportedTimestamp, RepositoryManifest, RepositoryName, Revision, ScrapeError, ScrapeOptions,
-    Scraper, ScraperCommon, ServerEndpoint,
+    ServerEndpoint,
 };
-use futures::{stream, StreamExt};
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use tokio::time::{timeout_at, Instant};
@@ -49,6 +49,7 @@ pub enum BackendResolution {
     AssumedS3IndexNotFound,
 }
 impl BackendResolution {
+    /// Whether the resolved backend skips index metadata and GeoAPI.
     pub fn is_s3(self) -> bool {
         matches!(self, Self::ConfiguredS3 | Self::AssumedS3IndexNotFound)
     }
@@ -58,7 +59,7 @@ impl BackendResolution {
 ///
 /// Construction does not fetch metadata. [`Self::scrape`] returns a
 /// [`ScrapedServer`] containing either read-only results or the original
-/// configuration together with an error. Use [`Scraper`] to share a connection
+/// configuration together with an error. Use [`crate::Scraper`] to share a connection
 /// pool and request budget across multiple servers or repeated runs.
 /// JSON accepts either `endpoint` or legacy `hostname` (converted to HTTP), but
 /// not both. Serialization always emits the canonical `endpoint` form.
@@ -75,8 +76,17 @@ struct ServerConfig {
     server_type: ServerType,
     #[serde(default)]
     backend_type: ServerBackendType,
+    #[serde(default, deserialize_with = "address")]
     endpoint: Option<ServerEndpoint>,
+    #[serde(default, deserialize_with = "address")]
     hostname: Option<Hostname>,
+}
+
+// Only an omitted field may default to None. A supplied null is not an address.
+fn address<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 impl TryFrom<ServerConfig> for Server {
     type Error = ConfigurationError;
@@ -142,7 +152,7 @@ impl Server {
     }
     fn failed(&self, error: CVMFSScraperError) -> ScrapedServer {
         ScrapedServer::Failed(FailedServer {
-            server: self.clone(),
+            server: Box::new(self.clone()),
             error,
         })
     }
@@ -154,7 +164,7 @@ impl Server {
     /// deadlines, response sizes, and concurrency. Configuration and discovery
     /// errors produce [`ScrapedServer::Failed`]; repository and optional-probe
     /// failures are retained in [`ServerReport`]. Each call creates a new client; use a
-    /// validated [`Scraper`] when the connection pool should be reused across calls.
+    /// validated [`crate::Scraper`] when the connection pool should be reused across calls.
     ///
     /// ```no_run
     /// use cvmfs_server_scraper::{RepositorySelection, ScrapeOptions, Server, ServerBackendType, ServerType};
@@ -168,16 +178,8 @@ impl Server {
     /// # Ok(()) }
     /// ```
     pub async fn scrape(&self, options: ScrapeOptions) -> ScrapedServer {
-        match Scraper::new()
-            .options(options)
-            .with_servers(vec![self.clone()])
-            .validate()
-        {
-            Ok(scraper) => scraper
-                .scrape()
-                .await
-                .pop()
-                .expect("one configured server yields one result"),
+        match options.client_for(std::slice::from_ref(self)) {
+            Ok(client) => self.scrape_with(&client, &options).await,
             Err(error) => self.failed(error.into()),
         }
     }
@@ -193,42 +195,44 @@ impl Server {
             Err(error) => self.failed(error),
         }
     }
+    async fn discover(
+        &self,
+        client: &ScrapeClient,
+        options: &ScrapeOptions,
+        deadline: Instant,
+    ) -> Result<(BackendResolution, Option<RepositoriesJSON>), ScrapeError> {
+        let resolution = match self.backend_type {
+            ServerBackendType::S3 => return Ok((BackendResolution::ConfiguredS3, None)),
+            ServerBackendType::CVMFS => BackendResolution::ConfiguredCvmfs,
+            ServerBackendType::AutoDetect => BackendResolution::DiscoveredCvmfs,
+        };
+        let index = before_deadline(
+            deadline,
+            self.endpoint.as_url().as_str(),
+            client.json::<RepositoriesJSON>(&self.endpoint.index()),
+        )
+        .await;
+        match index {
+            Ok(index) => {
+                self.validate_index(&index, options)?;
+                Ok((resolution, Some(index)))
+            }
+            Err(error)
+                if self.backend_type == ServerBackendType::AutoDetect && error.is_not_found() =>
+            {
+                Ok((BackendResolution::AssumedS3IndexNotFound, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
     async fn try_scrape(
         &self,
         client: &ScrapeClient,
         options: &ScrapeOptions,
         deadline: Instant,
     ) -> Result<ServerReport, CVMFSScraperError> {
-        let (backend, index) = match self.backend_type {
-            ServerBackendType::S3 => (BackendResolution::ConfiguredS3, None),
-            ServerBackendType::CVMFS | ServerBackendType::AutoDetect => {
-                match before_deadline(
-                    deadline,
-                    &self.endpoint.to_string(),
-                    client.json::<RepositoriesJSON>(&self.endpoint.index()),
-                )
-                .await
-                {
-                    Ok(index) => {
-                        self.validate_index(&index, options)?;
-                        let resolution = if self.backend_type == ServerBackendType::CVMFS {
-                            BackendResolution::ConfiguredCvmfs
-                        } else {
-                            BackendResolution::DiscoveredCvmfs
-                        };
-                        (resolution, Some(index))
-                    }
-                    Err(error)
-                        if self.backend_type == ServerBackendType::AutoDetect
-                            && error.is_not_found() =>
-                    {
-                        (BackendResolution::AssumedS3IndexNotFound, None)
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        };
-        let (metadata, discovered) = match index {
+        let (backend, index) = self.discover(client, options, deadline).await?;
+        let (metadata, names) = match index {
             Some(index) => {
                 let metadata = ServerMetadata {
                     schema_version: Some(index.schema),
@@ -242,13 +246,11 @@ impl Server {
                     .repositories
                     .into_iter()
                     .chain(index.replicas)
-                    .map(|r| r.name)
-                    .collect::<Vec<_>>();
-                (metadata, discovered)
+                    .map(|r| r.name);
+                (metadata, options.selection().resolve(discovered))
             }
-            None => (ServerMetadata::default(), Vec::new()),
+            None => (ServerMetadata::default(), options.selection().resolve([])),
         };
-        let names = options.selection().resolve(discovered);
         let limit = options.limits().repository_count().get();
         if names.len() > limit {
             return Err(ScrapeError::RepositoryLimit {
@@ -264,7 +266,7 @@ impl Server {
             .map(|name| async move {
                 let result = before_deadline(
                     deadline,
-                    &self.endpoint.to_string(),
+                    self.endpoint.as_url().as_str(),
                     self.scrape_repository(client, &name),
                 )
                 .await;
@@ -295,10 +297,11 @@ impl Server {
                 Err(error) => OptionalFetch::Failed(error),
             }
         };
-        let (contact, geoapi) = futures::join!(
+        let (contact, geoapi) = futures_util::future::join(
             contact_future,
-            self.fetch_geoapi(client, options, backend, repositories.first(), deadline)
-        );
+            self.fetch_geoapi(client, options, backend, repositories.first(), deadline),
+        )
+        .await;
         Ok(ServerReport {
             server: self.clone(),
             backend,
@@ -356,10 +359,11 @@ impl Server {
         let repository = self.endpoint.repository(name);
         let status_endpoint = repository.status();
         let manifest_endpoint = repository.manifest();
-        let (status, bytes) = futures::try_join!(
+        let (status, bytes) = futures_util::future::try_join(
             client.json::<StatusJSON>(&status_endpoint),
-            client.bytes(&manifest_endpoint)
-        )?;
+            client.bytes(&manifest_endpoint),
+        )
+        .await?;
         let manifest = Manifest::from_bytes(&bytes)
             .and_then(|m| m.bind_to_repository(name.clone()))
             .map_err(|source| CVMFSScraperError::Manifest {
@@ -526,8 +530,18 @@ impl ServerReport {
     }
     /// Whether the completed results contain the given repository or replica.
     pub fn has_repository(&self, name: &RepositoryName) -> bool {
-        self.repositories.iter().any(|r| r.name() == name)
+        self.repositories
+            .binary_search_by(|r| r.name().cmp(name))
+            .is_ok()
     }
+    /// Print the debug representation to standard output.
+    ///
+    /// # Panics
+    /// Panics if writing to standard output fails.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use Debug formatting with your preferred output stream"
+    )]
     pub fn output(&self) {
         println!("{self:#?}");
     }
@@ -545,18 +559,23 @@ impl std::fmt::Display for ServerReport {
 /// A failed configuration or discovery/selection step with the original server
 /// configuration and its error. Once repositories are selected, their failures
 /// and timeouts stay on [`ServerReport`], alongside any successful results.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{}: {error}", .server.endpoint())]
 pub struct FailedServer {
-    server: Server,
+    server: Box<Server>,
+    #[source]
     error: CVMFSScraperError,
 }
 impl FailedServer {
+    /// The original configuration, including the origin and role.
     pub fn server(&self) -> &Server {
         &self.server
     }
+    /// Host of the server whose scrape failed.
     pub fn hostname(&self) -> &str {
         self.server.hostname()
     }
+    /// Typed cause of the configuration or discovery failure.
     pub fn error(&self) -> &CVMFSScraperError {
         &self.error
     }
@@ -589,18 +608,35 @@ impl ScrapedServer {
             _ => None,
         }
     }
-    /// Extract the collection report. `Ok` means a report exists, not that its
-    /// repositories or optional probes all succeeded; inspect their outcomes.
-    pub fn into_report(self) -> Result<ServerReport, GenericError> {
+    /// Extract a report while retaining the full server configuration and error on failure.
+    /// Inspect [`ServerReport::repository_outcome`] even when this returns `Ok`.
+    ///
+    /// # Errors
+    /// Returns the original [`FailedServer`] if configuration or discovery failed.
+    pub fn into_result(self) -> Result<ServerReport, FailedServer> {
         match self {
-            Self::Collected(value) => Ok(*value),
-            Self::Failed(value) => Err(GenericError::TypeError(format!(
-                "{}: {}",
-                value.hostname(),
-                value.error()
-            ))),
+            Self::Collected(report) => Ok(*report),
+            Self::Failed(failure) => Err(failure),
         }
     }
+
+    /// Extract a report, flattening the failure to a message.
+    ///
+    /// # Errors
+    /// Returns a type error when the server failed before collection.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use into_result() to preserve the typed failure"
+    )]
+    pub fn into_report(self) -> Result<ServerReport, GenericError> {
+        self.into_result().map_err(|failure| {
+            GenericError::TypeError(format!("{}: {}", failure.hostname(), failure.error()))
+        })
+    }
+    /// Extract a failure that prevented collection.
+    ///
+    /// # Errors
+    /// Returns a type error if a collection report exists.
     pub fn into_failed_server(self) -> Result<FailedServer, GenericError> {
         match self {
             Self::Failed(value) => Ok(value),
@@ -610,6 +646,14 @@ impl ScrapedServer {
             ))),
         }
     }
+    /// Compatibility alias for [`Self::into_failed_server`].
+    ///
+    /// # Errors
+    /// Returns a type error if a collection report exists.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use into_failed_server() or match into_result()"
+    )]
     pub fn get_failed_server(self) -> Result<FailedServer, GenericError> {
         self.into_failed_server()
     }
@@ -622,9 +666,11 @@ pub struct FailedRepository {
     error: CVMFSScraperError,
 }
 impl FailedRepository {
+    /// Selected name whose status or manifest could not be collected.
     pub fn name(&self) -> &RepositoryName {
         &self.name
     }
+    /// The endpoint or parsing error for this repository.
     pub fn error(&self) -> &CVMFSScraperError {
         &self.error
     }
@@ -670,6 +716,14 @@ impl ServerMetadata {
     pub fn os_id(&self) -> Option<&str> {
         self.os_id.as_deref()
     }
+    /// Print the debug representation to standard output.
+    ///
+    /// # Panics
+    /// Panics if writing to standard output fails.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use Debug formatting with your preferred output stream"
+    )]
     pub fn output(&self) {
         println!("{self:#?}");
     }
@@ -708,6 +762,14 @@ impl PopulatedRepositoryOrReplica {
     pub fn revision(&self) -> Revision {
         self.manifest.manifest().revision()
     }
+    /// Print the debug representation to standard output.
+    ///
+    /// # Panics
+    /// Panics if writing to standard output fails.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use Debug formatting with your preferred output stream"
+    )]
     pub fn output(&self) {
         println!("{self:#?}");
     }

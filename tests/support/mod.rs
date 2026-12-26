@@ -13,23 +13,23 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-pub fn manifest(name: &str) -> Vec<u8> {
+pub(super) fn manifest(name: &str) -> Vec<u8> {
     format!(
         "C{}\nRd41d8cd98f00b204e9800998ecf8427e\nD900\nS42\nN{name}\n",
         "ab".repeat(20)
     )
     .into_bytes()
 }
-pub fn index(names: &[&str]) -> Vec<u8> {
+pub(super) fn index(names: &[&str]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"schema": 1, "replicas": names.iter().map(|name| serde_json::json!({"name":name,"url":format!("/cvmfs/{name}")})).collect::<Vec<_>>(), "repositories": []})).unwrap()
 }
-pub struct Reply {
-    pub bytes: Vec<u8>,
-    pub gate: Option<Arc<Semaphore>>,
-    pub delay: Option<Duration>,
+pub(super) struct Reply {
+    pub(super) bytes: Vec<u8>,
+    gate: Option<Arc<Semaphore>>,
+    delay: Option<Duration>,
 }
 impl Reply {
-    pub fn status(status: u16, body: impl AsRef<[u8]>) -> Self {
+    pub(super) fn status(status: u16, body: impl AsRef<[u8]>) -> Self {
         let body = body.as_ref();
         let mut bytes = format!(
             "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -39,29 +39,29 @@ impl Reply {
         bytes.extend_from_slice(body);
         Self::raw(bytes)
     }
-    pub fn ok(body: impl AsRef<[u8]>) -> Self {
+    pub(super) fn ok(body: impl AsRef<[u8]>) -> Self {
         Self::status(200, body)
     }
-    pub fn raw(bytes: Vec<u8>) -> Self {
+    pub(super) fn raw(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
             gate: None,
             delay: None,
         }
     }
-    pub fn gated(mut self, gate: Arc<Semaphore>) -> Self {
+    pub(super) fn gated(mut self, gate: Arc<Semaphore>) -> Self {
         self.gate = Some(gate);
         self
     }
-    pub fn delayed(mut self, delay: Duration) -> Self {
+    pub(super) fn delayed(mut self, delay: Duration) -> Self {
         self.delay = Some(delay);
         self
     }
-    pub fn redirect(location: &str) -> Self {
+    pub(super) fn redirect(location: &str) -> Self {
         Self::raw(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes())
     }
 }
-pub fn normal_reply(path: &str) -> Reply {
+pub(super) fn normal_reply(path: &str) -> Reply {
     if path.ends_with("repositories.json") {
         return Reply::ok(index(&["example.org"]));
     }
@@ -80,20 +80,20 @@ pub fn normal_reply(path: &str) -> Reply {
     Reply::status(404, "")
 }
 #[derive(Default)]
-pub struct Requests {
+pub(super) struct Requests {
     paths: Mutex<Vec<String>>,
     changed: Notify,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
 impl Requests {
-    pub fn paths(&self) -> Vec<String> {
+    pub(super) fn paths(&self) -> Vec<String> {
         self.paths.lock().unwrap().clone()
     }
-    pub fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
-    pub async fn wait_for(&self, count: usize) {
+    pub(super) async fn wait_for(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let changed = self.changed.notified();
@@ -113,13 +113,13 @@ impl Drop for Active {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
-pub struct Fixture {
-    pub endpoint: ServerEndpoint,
-    pub requests: Arc<Requests>,
+pub(super) struct Fixture {
+    pub(super) endpoint: ServerEndpoint,
+    pub(super) requests: Arc<Requests>,
     task: JoinHandle<()>,
 }
 impl Fixture {
-    pub async fn new(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
+    pub(super) async fn new(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap())
             .parse()
@@ -167,7 +167,7 @@ impl Fixture {
             task,
         }
     }
-    pub fn server(&self, backend: ServerBackendType) -> Server {
+    pub(super) fn server(&self, backend: ServerBackendType) -> Server {
         Server::new(ServerType::Stratum1, backend, self.endpoint.clone())
     }
 }
@@ -176,7 +176,7 @@ impl Drop for Fixture {
         self.task.abort();
     }
 }
-pub fn only(names: &[&str]) -> ScrapeOptions {
+pub(super) fn only(names: &[&str]) -> ScrapeOptions {
     ScrapeOptions::default()
         .with_selection(RepositorySelection::only(
             names.iter().map(|name| name.parse().unwrap()),

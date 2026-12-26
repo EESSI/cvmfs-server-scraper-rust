@@ -1,3 +1,4 @@
+//! Deterministic scraper and transport behavior with local HTTP fixtures.
 mod support;
 use cvmfs_server_scraper::*;
 use rstest::rstest;
@@ -39,7 +40,7 @@ async fn repository_failures_preserve_successes_and_continue_queued_work(
         .await;
     assert!(result.as_failed_server().is_none());
     assert!(result.as_report().is_some());
-    let server = result.into_report().unwrap();
+    let server = result.into_result().unwrap();
     assert_eq!(server.repository_outcome(), RepositoryOutcome::Partial);
     assert_eq!(
         server
@@ -79,7 +80,7 @@ async fn all_repository_failures_remain_visible_and_skip_geoapi() {
         .server(ServerBackendType::CVMFS)
         .scrape(only(&["b.org", "a.org"]).with_geoapi(GeoapiProbe::default()))
         .await;
-    let server = result.into_report().unwrap();
+    let server = result.into_result().unwrap();
     assert_eq!(server.repository_outcome(), RepositoryOutcome::AllFailed);
     assert!(server.repositories().is_empty());
     assert_eq!(
@@ -131,7 +132,7 @@ async fn optional_deadlines_preserve_repositories_and_completed_probes(
         .await
         .unwrap()
         .unwrap();
-    let server = result.into_report().unwrap();
+    let server = result.into_result().unwrap();
     assert_eq!(server.repository_outcome(), RepositoryOutcome::Complete);
     assert_eq!(server.repositories().len(), 1);
     if stall_contact {
@@ -169,7 +170,7 @@ async fn repository_deadline_preserves_success_and_reports_active_and_queued_nam
                 .with_server_timeout(RequestTimeout::new(Duration::from_millis(500)).unwrap()),
         );
     let result = fixture.server(ServerBackendType::S3).scrape(options).await;
-    let server = result.into_report().unwrap();
+    let server = result.into_result().unwrap();
     assert_eq!(server.repository_outcome(), RepositoryOutcome::Partial);
     assert_eq!(server.repositories().len(), 1);
     assert_eq!(server.repositories()[0].name().as_str(), "a.org");
@@ -261,7 +262,7 @@ async fn forced_only_and_discovery_have_distinct_selection_rules() {
         ))
         .with_geoapi(GeoapiProbe::Disabled);
     let server = fixture.server(ServerBackendType::CVMFS);
-    let populated = server.scrape(options).await.into_report().unwrap();
+    let populated = server.scrape(options).await.into_result().unwrap();
     assert_eq!(
         populated
             .repositories()
@@ -273,7 +274,7 @@ async fn forced_only_and_discovery_have_distinct_selection_rules() {
     let populated = server
         .scrape(only(&["excluded.org"]))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(populated.repositories().len(), 1);
     assert_eq!(populated.repositories()[0].name().as_str(), "excluded.org");
@@ -303,7 +304,7 @@ async fn preflight_rejects_empty_effective_s3_selection_and_empty_servers() {
         .server(ServerBackendType::S3)
         .scrape(only(&["example.org"]))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(populated.backend(), BackendResolution::ConfiguredS3);
     assert!(fixture
@@ -345,7 +346,7 @@ async fn autodetection_only_assumes_s3_on_404() {
         .server(ServerBackendType::AutoDetect)
         .scrape(only(&["example.org"]))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(
         populated.backend(),
@@ -435,7 +436,7 @@ async fn scraper_preserves_binary_manifest_signature() {
         .server(ServerBackendType::S3)
         .scrape(only(&["example.org"]))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(
         populated.repositories()[0]
@@ -454,16 +455,16 @@ async fn valid_geoapi_is_mapped_and_invalid_geoapi_preserves_repository_data() {
         .server(ServerBackendType::AutoDetect)
         .scrape(ScrapeOptions::default())
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(populated.backend(), BackendResolution::DiscoveredCvmfs);
     let GeoapiOutcome::Available(query) = populated.geoapi() else {
         panic!("expected available GeoAPI")
     };
-    assert_eq!(
-        query.map_response_order_to_geoapi_hostnames(),
-        *DEFAULT_GEOAPI_SERVERS
-    );
+    assert!(query
+        .ordering()
+        .ordered_hosts()
+        .eq(DEFAULT_GEOAPI_SERVERS.iter()));
     assert!(query.check_against_expected_order_by_hostname(&DEFAULT_GEOAPI_SERVERS));
     for bad in ["0,1,2", "1,1,2", "1,2,4", "1,2"] {
         let fixture = Fixture::new(move |path| {
@@ -478,12 +479,37 @@ async fn valid_geoapi_is_mapped_and_invalid_geoapi_preserves_repository_data() {
             .server(ServerBackendType::CVMFS)
             .scrape(ScrapeOptions::default())
             .await
-            .into_report()
+            .into_result()
             .unwrap();
         assert_eq!(populated.repositories().len(), 1);
         assert!(matches!(populated.geoapi(), GeoapiOutcome::Failed(_)));
     }
 }
+
+#[tokio::test]
+async fn larger_configured_limits_cannot_override_the_geoapi_protocol_limit() {
+    let fixture = Fixture::new(|path| {
+        if path.contains("/geo/") {
+            Reply::ok(" ".repeat(16 * 1024 + 1))
+        } else {
+            normal_reply(path)
+        }
+    })
+    .await;
+    let limits = ScrapeLimits::default().with_geoapi_bytes(ResponseByteLimit::new(65536).unwrap());
+    let report = fixture
+        .server(ServerBackendType::CVMFS)
+        .scrape(ScrapeOptions::default().with_limits(limits))
+        .await
+        .into_result()
+        .unwrap();
+    assert_eq!(report.repository_outcome(), RepositoryOutcome::Complete);
+    assert!(matches!(
+        report.geoapi(),
+        GeoapiOutcome::Failed(ScrapeError::BodyTooLarge { limit: 16_384, .. })
+    ));
+}
+
 #[tokio::test]
 async fn optional_metadata_has_distinct_available_absent_and_failed_states() {
     for status in [200, 404, 500] {
@@ -499,7 +525,7 @@ async fn optional_metadata_has_distinct_available_absent_and_failed_states() {
             .server(ServerBackendType::S3)
             .scrape(only(&["example.org"]))
             .await
-            .into_report()
+            .into_result()
             .unwrap();
         match (status, populated.contact()) {
             (200, OptionalFetch::Available(metadata)) => {
@@ -522,7 +548,7 @@ async fn optional_metadata_has_distinct_available_absent_and_failed_states() {
         .server(ServerBackendType::S3)
         .scrape(only(&["example.org"]))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert!(matches!(
         populated.contact(),
@@ -547,7 +573,7 @@ async fn stratum0_and_s3_do_not_probe_geoapi() {
     let populated = server
         .scrape(ScrapeOptions::default())
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert!(matches!(
         populated.geoapi(),
@@ -559,7 +585,7 @@ async fn stratum0_and_s3_do_not_probe_geoapi() {
         .server(ServerBackendType::S3)
         .scrape(options)
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert!(matches!(populated.geoapi(), GeoapiOutcome::Unsupported));
     assert!(!fixture.requests.paths().iter().any(|p| p.contains("/geo/")));
@@ -570,10 +596,9 @@ async fn redirects_never_leave_the_configured_origin() {
     for policy in [RedirectPolicy::None, RedirectPolicy::SameOrigin] {
         let target = destination.endpoint.to_string();
         let fixture = Fixture::new(move |_| Reply::redirect(&format!("{target}private"))).await;
-        let result = fixture
-            .server(ServerBackendType::S3)
-            .scrape(only(&["example.org"]).with_redirects(policy))
-            .await;
+        let options = only(&["example.org"]).with_redirects(policy);
+        assert_eq!(options.redirects(), policy);
+        let result = fixture.server(ServerBackendType::S3).scrape(options).await;
         assert_eq!(
             result.as_report().unwrap().repository_outcome(),
             RepositoryOutcome::AllFailed
@@ -598,7 +623,7 @@ async fn same_origin_redirects_are_opt_in_and_bounded() {
             .server(ServerBackendType::S3)
             .scrape(only(&["example.org"]))
             .await
-            .into_report()
+            .into_result()
             .unwrap()
             .repository_outcome(),
         RepositoryOutcome::AllFailed
@@ -608,7 +633,7 @@ async fn same_origin_redirects_are_opt_in_and_bounded() {
             .server(ServerBackendType::S3)
             .scrape(only(&["example.org"]).with_redirects(RedirectPolicy::SameOrigin))
             .await
-            .into_report()
+            .into_result()
             .unwrap()
             .repository_outcome(),
         RepositoryOutcome::Complete
@@ -649,7 +674,7 @@ async fn response_limits_cover_content_length_chunking_and_truncated_bodies() {
             .server(ServerBackendType::S3)
             .scrape(only(&["example.org"]))
             .await
-            .into_report()
+            .into_result()
             .unwrap()
             .repository_outcome(),
         RepositoryOutcome::AllFailed
@@ -704,7 +729,7 @@ async fn repository_fetches_are_concurrent_but_respect_the_repository_limit() {
         .iter()
         .all(|p| !p.contains("c.org")));
     gate.add_permits(100);
-    let result = task.await.unwrap().into_report().unwrap();
+    let result = task.await.unwrap().into_result().unwrap();
     assert_eq!(
         result
             .repositories()
@@ -734,7 +759,7 @@ async fn global_request_limit_applies_across_servers() {
     gate.add_permits(100);
     for result in task.await.unwrap() {
         assert_eq!(
-            result.into_report().unwrap().repository_outcome(),
+            result.into_result().unwrap().repository_outcome(),
             RepositoryOutcome::Complete
         );
     }
@@ -838,7 +863,7 @@ async fn response_limits_apply_to_each_resource_kind() {
         .server(ServerBackendType::CVMFS)
         .scrape(options)
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert!(matches!(
         populated.contact(),
@@ -884,7 +909,7 @@ async fn result_accessors_and_server_metadata_remain_consistent() {
     );
     assert!(result.as_failed_server().is_none());
     assert!(result.clone().into_failed_server().is_err());
-    let populated = result.into_report().unwrap();
+    let populated = result.into_result().unwrap();
     assert_eq!(populated.backend(), BackendResolution::ConfiguredCvmfs);
     assert_eq!(populated.metadata().schema_version(), Some(1));
     assert_eq!(populated.metadata().os_id(), Some("rhel"));
@@ -902,8 +927,8 @@ async fn result_accessors_and_server_metadata_remain_consistent() {
             .unwrap()
             .datetime()
             .unwrap()
-            .to_rfc3339(),
-        "2024-06-21T17:40:02+00:00"
+            .to_string(),
+        "2024-06-21T17:40:02Z"
     );
     assert_eq!(
         repository.last_gc().unwrap().as_str(),
@@ -926,7 +951,16 @@ async fn result_accessors_and_server_metadata_remain_consistent() {
         .await;
     assert!(failure.as_failed_server().is_some());
     assert!(failure.as_report().is_none());
-    assert!(failure.clone().into_report().is_err());
+    let err = failure.clone().into_result().unwrap_err();
+    assert_eq!(
+        err.server().endpoint(),
+        fixture.server(ServerBackendType::S3).endpoint()
+    );
+    assert!(matches!(
+        err.error(),
+        CVMFSScraperError::Scrape(ScrapeError::EmptyRepositoryList(_))
+    ));
+    assert!(std::error::Error::source(&err).is_some());
     assert!(failure.into_failed_server().is_ok());
 }
 
@@ -1108,7 +1142,7 @@ async fn empty_cvmfs_selection_skips_geoapi_without_inventing_a_repository() {
         .server(ServerBackendType::CVMFS)
         .scrape(ScrapeOptions::default().with_selection(RepositorySelection::only([])))
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(populated.repository_outcome(), RepositoryOutcome::Empty);
     assert!(populated.repositories().is_empty());
@@ -1144,7 +1178,7 @@ async fn custom_geoapi_hosts_are_bound_to_the_query_and_response() {
         .scrape()
         .await
         .remove(0)
-        .into_report()
+        .into_result()
         .unwrap();
     let GeoapiOutcome::Available(query) = populated.geoapi() else {
         panic!("expected GeoAPI result")
@@ -1180,7 +1214,7 @@ async fn geoapi_transport_and_encoding_failures_preserve_repositories(#[case] re
         .server(ServerBackendType::CVMFS)
         .scrape(ScrapeOptions::default())
         .await
-        .into_report()
+        .into_result()
         .unwrap();
     assert_eq!(populated.repositories().len(), 1);
     let GeoapiOutcome::Failed(error) = populated.geoapi() else {
@@ -1214,7 +1248,7 @@ async fn manifest_body_exactly_at_the_limit_is_accepted(#[case] chunked: bool) {
             .server(ServerBackendType::S3)
             .scrape(options)
             .await
-            .into_report()
+            .into_result()
             .unwrap()
             .repository_outcome(),
         RepositoryOutcome::Complete

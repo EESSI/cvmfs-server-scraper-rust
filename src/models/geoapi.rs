@@ -2,16 +2,23 @@ use crate::{Hostname, ScrapeError, ServerEndpoint};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
+pub(crate) const MAX_GEOAPI_BYTES: usize = 16 * 1024;
+
 /// One-based GeoAPI wire index. The ordering validates its upper bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct GeoapiHostId(NonZeroUsize);
 impl GeoapiHostId {
+    /// Construct a one-based position.
+    ///
+    /// # Errors
+    /// Zero is never a valid position.
     pub fn new(value: usize) -> Result<Self, ScrapeError> {
         NonZeroUsize::new(value).map(Self).ok_or_else(|| {
             ScrapeError::GeoAPIFailure("host IDs are one-based; 0 is invalid".into())
         })
     }
+    /// The original one-based wire value.
     pub fn get(self) -> usize {
         self.0.get()
     }
@@ -36,8 +43,12 @@ impl TryFrom<RawOrdering> for GeoapiOrdering {
     }
 }
 impl GeoapiOrdering {
+    /// Bind every response ID to exactly one query host.
+    ///
+    /// # Errors
+    /// Rejects invalid host lists and incomplete, duplicate or out-of-range positions.
     pub fn new(hosts: Vec<Hostname>, response: Vec<GeoapiHostId>) -> Result<Self, ScrapeError> {
-        crate::GeoapiHosts::new(hosts.clone())?;
+        crate::GeoapiHosts::validate(&hosts)?;
         if hosts.len() != response.len() {
             return Err(ScrapeError::GeoAPIFailure(format!(
                 "expected {} nonempty host IDs, received {}",
@@ -65,8 +76,12 @@ impl GeoapiOrdering {
         }
         Ok(Self { hosts, response })
     }
+    /// Parse comma-separated decimal IDs in server preference order.
+    ///
+    /// # Errors
+    /// Rejects responses over 16 KiB, malformed IDs and invalid permutations.
     pub fn from_response(hosts: Vec<Hostname>, text: &str) -> Result<Self, ScrapeError> {
-        if text.len() > 16 * 1024 {
+        if text.len() > MAX_GEOAPI_BYTES {
             return Err(ScrapeError::GeoAPIFailure(
                 "response exceeds 16384 bytes".into(),
             ));
@@ -74,23 +89,30 @@ impl GeoapiOrdering {
         let response = text
             .trim()
             .split(',')
+            .take(hosts.len().saturating_add(1))
+            .map(str::trim)
             .map(|s| {
-                let id = s.trim().parse::<usize>().map_err(|_| {
-                    ScrapeError::GeoAPIFailure(format!(
-                        "invalid host ID {s:?}; expected a positive integer"
-                    ))
-                })?;
+                let id = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|_| !s.starts_with('+'))
+                    .ok_or_else(|| {
+                        ScrapeError::GeoAPIFailure("expected a decimal host ID".into())
+                    })?;
                 GeoapiHostId::new(id)
             })
             .collect::<Result<_, _>>()?;
         Self::new(hosts, response)
     }
+    /// Hosts in the original request order.
     pub fn hosts(&self) -> &[Hostname] {
         &self.hosts
     }
+    /// Validated one-based positions in the response.
     pub fn response(&self) -> &[GeoapiHostId] {
         &self.response
     }
+    /// Borrow hosts in the server's preferred order.
     pub fn ordered_hosts(&self) -> impl Iterator<Item = &Hostname> {
         self.response.iter().map(|id| &self.hosts[id.get() - 1])
     }
@@ -111,21 +133,38 @@ impl GeoapiServerQuery {
     pub(crate) fn new(endpoint: ServerEndpoint, ordering: GeoapiOrdering) -> Self {
         Self { endpoint, ordering }
     }
+    /// Origin that answered this query.
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
     }
+    /// The validated ranking and query hosts.
     pub fn ordering(&self) -> &GeoapiOrdering {
         &self.ordering
     }
+    /// Print the debug representation to standard output.
+    ///
+    /// # Panics
+    /// Panics if writing to standard output fails.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use Debug formatting with your preferred output stream"
+    )]
     pub fn output(&self) {
         println!("{self:#?}");
     }
+    /// Compare the complete one-based response in order.
     pub fn check_against_expected_order_by_id(&self, expected: &[GeoapiHostId]) -> bool {
         self.ordering.response() == expected
     }
+    /// Compare the complete ordered host list without allocating.
     pub fn check_against_expected_order_by_hostname(&self, expected: &[Hostname]) -> bool {
         self.ordering.ordered_hosts().eq(expected.iter())
     }
+    /// Copy every ranked host into an owned vector.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use ordering().ordered_hosts() and clone only when needed"
+    )]
     pub fn map_response_order_to_geoapi_hostnames(&self) -> Vec<Hostname> {
         self.ordering.ordered_hosts().cloned().collect()
     }
