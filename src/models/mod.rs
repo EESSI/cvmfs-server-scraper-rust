@@ -22,7 +22,7 @@ pub use geoapi::{
 pub use manifest_values::{
     CatalogSize, CatalogTtl, ContentHash, HashAlgorithm, Revision, RootPathMd5, UnixTimestamp,
 };
-pub use meta_json::ContactMetadata;
+pub use meta_json::{ContactMetadata, MetadataView};
 pub use servers::{
     BackendResolution, FailedRepository, FailedServer, OptionalFetch, PopulatedRepositoryOrReplica,
     RepositoryOutcome, ScrapedServer, Server, ServerBackendType, ServerMetadata, ServerReport,

@@ -2,10 +2,10 @@ use crate::models::{cvmfs_status_json::StatusJSON, repositories_json::Repositori
 use crate::transport::ScrapeClient;
 use crate::utilities::generate_random_string;
 use crate::{
-    CVMFSScraperError, ConfigurationError, ContactMetadata, GenericError, GeoapiOrdering,
-    GeoapiOutcome, GeoapiProbe, GeoapiServerQuery, GeoapiSkipReason, Hostname, Manifest,
-    ReportedTimestamp, RepositoryManifest, RepositoryName, Revision, ScrapeError, ScrapeOptions,
-    ServerEndpoint,
+    CVMFSScraperError, CatalogSize, CatalogTtl, ConfigurationError, ContactMetadata, GenericError,
+    GeoapiOrdering, GeoapiOutcome, GeoapiProbe, GeoapiServerQuery, GeoapiSkipReason, Hostname,
+    Manifest, ManifestError, ReportedTimestamp, RepositoryManifest, RepositoryName, RequestTimeout,
+    Revision, ScrapeError, ScrapeOptions, ServerEndpoint,
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -179,7 +179,10 @@ impl Server {
     /// ```
     pub async fn scrape(&self, options: ScrapeOptions) -> ScrapedServer {
         match options.client_for(std::slice::from_ref(self)) {
-            Ok(client) => self.scrape_with(&client, &options).await,
+            Ok(client) => {
+                self.scrape_with(&client, &options, options.limits().server_timeout())
+                    .await
+            }
             Err(error) => self.failed(error.into()),
         }
     }
@@ -187,9 +190,10 @@ impl Server {
         &self,
         client: &ScrapeClient,
         options: &ScrapeOptions,
+        timeout: RequestTimeout,
     ) -> ScrapedServer {
         log::debug!("Scraping {}", self.endpoint);
-        let deadline = Instant::now() + options.limits().server_timeout().get();
+        let deadline = Instant::now() + timeout.get();
         match self.try_scrape(client, options, deadline).await {
             Ok(server) => ScrapedServer::Collected(Box::new(server)),
             Err(error) => self.failed(error),
@@ -761,6 +765,21 @@ impl PopulatedRepositoryOrReplica {
     /// Revision number from the bound manifest.
     pub fn revision(&self) -> Revision {
         self.manifest.manifest().revision()
+    }
+    /// Size of the root catalog in bytes, defaulting to zero if omitted.
+    pub fn catalog_size(&self) -> CatalogSize {
+        self.manifest.manifest().catalog_size()
+    }
+    /// Root catalog time to live in seconds.
+    pub fn ttl(&self) -> CatalogTtl {
+        self.manifest.manifest().ttl()
+    }
+    /// Checked Unix publication time, or `None` if the manifest omitted it.
+    ///
+    /// # Errors
+    /// See [`Manifest::published_at_seconds`] for the supported range.
+    pub fn published_at_seconds(&self) -> Result<Option<i64>, ManifestError> {
+        self.manifest.manifest().published_at_seconds()
     }
     /// Print the debug representation to standard output.
     ///

@@ -2,9 +2,9 @@
 
 This Rust library fetches CVMFS repository indexes, manifests, status files, server metadata, and GeoAPI responses. Domain values validate at input boundaries, HTTP work has explicit resource limits, and results distinguish backend assumptions and optional probe failures.
 
-## Version 0.2.0 — 2026-12-26
+## Version 0.2.1 — 2026-12-26
 
-Version 0.2.0 returns Jiff timestamps, preserves typed server failures and tightens input validation. It requires **Rust 1.88 or newer**. See the [release notes](https://github.com/EESSI/cvmfs-server-scraper-rust/releases/tag/v0.2.0) and [migration guide for 0.1.x](#migrating-from-01x). Upgrading from 0.0.7 also requires the [0.0.7 migration steps](#migrating-from-007).
+Version 0.2.1 adds [status page integration](#status-page-integration) while preserving the 0.2.0 API and serialized data. It requires **Rust 1.88 or newer**. See the [release notes](https://github.com/EESSI/cvmfs-server-scraper-rust/releases/tag/v0.2.1) and [migration guide for 0.1.x](#migrating-from-01x). Upgrading from 0.0.7 also requires the [0.0.7 migration steps](#migrating-from-007).
 
 While the crate is pre-1.0, breaking API changes increment the minor version and compatible changes increment the patch version.
 
@@ -14,7 +14,7 @@ Add these dependencies to run the example with Tokio.
 
 ```toml
 [dependencies]
-cvmfs_server_scraper = "0.2.0"
+cvmfs_server_scraper = "0.2.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -53,7 +53,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For repeated runs or multiple servers, build a reusable [`Scraper`](https://docs.rs/cvmfs_server_scraper/0.2.0/cvmfs_server_scraper/#example-scrape-several-servers). It shares connections and limits the total number of in-flight requests.
+For repeated runs or multiple servers, build a reusable [`Scraper`](https://docs.rs/cvmfs_server_scraper/0.2.1/cvmfs_server_scraper/#example-scrape-several-servers). It shares connections and limits the total number of in-flight requests.
+
+## Status page integration
+
+Keep a validated scraper across collection cycles. `scrape_with_server_timeout(timeout)` accepts a checked `RequestTimeout` for one run while sharing the same connection pool and request budget. This changes the timeout for each admitted server. The original plan and other calls keep their own deadlines.
+
+### Inputs to status rules
+
+Use `scraper.plan().options().selection().explicit_repositories()` for the names expected before discovery, including when an index is unavailable. Apply that same set when calculating uptime and daily rollups. Discovery mode removes excluded names, and only mode uses the exact configured set. An empty set leaves no explicit expectations.
+
+Keep the configured server inventory when a scrape fails. For each collected report, use `repositories()` for observed revisions and `failed_repositories()` for named failures. Check `repository_outcome()` before counting a server as available. An empty selection and a failed collection have different meanings. Compare revisions across servers using the same repository name.
+
+The status application owns rule order, thresholds, replication grace and history retention. Keep those settings alongside the results if consumers need to explain a status. Publish only the intended configuration fields. The scraper has no access to application rules, storage paths or Grafana settings.
+
+### Publishing server metadata
+
+Both metadata views serialize a flat object with ten stable keys. Missing and withheld values are `null`. For JSON output add `serde_json = "1"` to your application.
+
+| Field | `public_metadata()` | `combined_metadata()` |
+| --- | --- | --- |
+| `schema_version`, `cvmfs_version`, `last_geodb_update` | Index values including the original date text | Same |
+| `os_id`, `os_version_id`, `os_pretty_name` | Included unless `without_os()` is set | Included |
+| `organisation` | Included when supplied | Included when supplied |
+| `administrator`, `email` | Opt in separately with `with_administrator()` and `with_email()` | Included |
+| `custom` | Opt in to exact top-level scalar keys with `with_custom_keys(...)` | All custom JSON, including nested values |
+
+```rust
+use cvmfs_server_scraper::ServerReport;
+
+fn page_metadata(report: &ServerReport) -> serde_json::Result<serde_json::Value> {
+    let metadata = report.public_metadata().without_os().with_custom_keys(["site"]);
+    serde_json::to_value(metadata)
+}
+```
+
+Use `serde_json::to_value(report.combined_metadata())?` only when the consumer is meant to receive all contact information. This preserves the legacy status page layout without manually merging two JSON objects. Values come from the server. Review each field before publishing, escape text for HTML and inspect `report.contact()` for the distinction between a missing file and a failed request.
+
+### Manifest observations
+
+Use `repo.revision().get()`, `repo.catalog_size().get()`, `repo.ttl().get()` and `repo.published_at_seconds()` directly on each successful repository. The last method returns checked Unix seconds without requiring a date library in the adapter. Handle each repository separately so a bad timestamp cannot erase other observations.
+
+```rust
+use cvmfs_server_scraper::ServerReport;
+
+fn publication_times(report: &ServerReport) {
+    for repo in report.repositories() {
+        match repo.published_at_seconds() {
+            Ok(Some(seconds)) => println!("{} published at {seconds}", repo.name()),
+            Ok(None) => println!("{} has no publication time", repo.name()),
+            Err(error) => eprintln!("{} has an invalid timestamp: {error}", repo.name()),
+        }
+    }
+}
+```
 
 ## Repository selection and backends
 
@@ -197,8 +250,8 @@ use cvmfs_server_scraper::Manifest;
 
 fn legacy_observation(manifest: &Manifest) -> Result<(i32, i64), Box<dyn std::error::Error>> {
     let revision = i32::try_from(manifest.revision().get())?;
-    let timestamp = manifest.published_at().ok_or("publication timestamp is missing")?;
-    Ok((revision, timestamp.datetime()?.as_second()))
+    let timestamp = manifest.published_at_seconds()?.ok_or("publication timestamp is missing")?;
+    Ok((revision, timestamp))
 }
 ```
 
