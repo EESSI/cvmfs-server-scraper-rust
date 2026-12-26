@@ -107,8 +107,8 @@ fn assert_geoapi(server: &ServerReport, hosts: &[Hostname]) {
     };
     assert_eq!(query.endpoint(), server.server().endpoint());
     assert_eq!(query.ordering().hosts(), hosts);
-    let mut ordered = query.map_response_order_to_geoapi_hostnames();
-    let mut expected = hosts.to_vec();
+    let mut ordered: Vec<_> = query.ordering().ordered_hosts().collect();
+    let mut expected: Vec<_> = hosts.iter().collect();
     ordered.sort();
     expected.sort();
     assert_eq!(ordered, expected);
@@ -296,7 +296,6 @@ async fn online_validated_scraper_can_be_reused_across_cycles() {
     // A single shared permit forces queued requests to make progress in both runs.
     let limits = options
         .limits()
-        .clone()
         .with_requests(ConcurrencyLimit::new(1).unwrap());
     let scraper = Scraper::new()
         .options(options.with_limits(limits))

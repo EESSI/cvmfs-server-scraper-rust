@@ -3,7 +3,7 @@ use crate::{
     ConfigurationError, Hostname, RedirectPolicy, RepositoryName, ScrapeError, ScrapeLimits,
     ScrapedServer, Server, ServerBackendType, DEFAULT_GEOAPI_SERVERS,
 };
-use futures::{stream, StreamExt};
+use futures_util::{stream, StreamExt};
 use std::collections::BTreeSet;
 
 /// Repository inclusion rules. Only mode has no exclusion state.
@@ -64,6 +64,14 @@ impl RepositorySelection {
                 .collect(),
         }
     }
+    fn has_explicit_names(&self) -> bool {
+        match self {
+            Self::Only { repositories } => !repositories.is_empty(),
+            Self::Discover { include, exclude } => {
+                include.iter().any(|name| !exclude.contains(name))
+            }
+        }
+    }
     fn configured_count(&self) -> usize {
         match self {
             Self::Only { repositories } => repositories.len(),
@@ -83,6 +91,10 @@ impl GeoapiHosts {
     /// Returns a configuration error for empty, oversized, or duplicate lists.
     /// Use [`GeoapiProbe::Disabled`] to disable queries instead of an empty list.
     pub fn new(hosts: Vec<Hostname>) -> Result<Self, ConfigurationError> {
+        Self::validate(&hosts)?;
+        Ok(Self(hosts))
+    }
+    pub(crate) fn validate(hosts: &[Hostname]) -> Result<(), ConfigurationError> {
         if hosts.is_empty() || hosts.len() > 128 {
             return Err(ConfigurationError {
                 field: "GeoAPI hosts",
@@ -96,7 +108,7 @@ impl GeoapiHosts {
                 reason: "duplicate hostname".into(),
             });
         }
-        Ok(Self(hosts))
+        Ok(())
     }
     /// Hosts in the query order used to interpret one-based GeoAPI response IDs.
     pub fn as_slice(&self) -> &[Hostname] {
@@ -129,6 +141,7 @@ impl Default for GeoapiProbe {
 /// [`ScrapeLimits::default`], and disable redirects. Use these options with either
 /// [`Server::scrape`] or [`ScraperCommon::options`]. Each setter replaces its setting.
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct ScrapeOptions {
     selection: RepositorySelection,
     geoapi: GeoapiProbe,
@@ -136,6 +149,38 @@ pub struct ScrapeOptions {
     redirects: RedirectPolicy,
 }
 impl ScrapeOptions {
+    pub(crate) fn client_for(&self, servers: &[Server]) -> Result<ScrapeClient, ScrapeError> {
+        if servers.is_empty() {
+            return Err(ConfigurationError {
+                field: "servers",
+                reason: "at least one server is required".into(),
+            }
+            .into());
+        }
+        let limit = self.limits.repository_count().get();
+        let configured = self.selection.configured_count();
+        if configured > limit {
+            return Err(ScrapeError::RepositoryLimit {
+                actual: configured,
+                limit,
+            });
+        }
+        if !self.selection.has_explicit_names() {
+            if let Some(server) = servers
+                .iter()
+                .find(|s| s.backend_type() == ServerBackendType::S3)
+            {
+                return Err(ScrapeError::EmptyRepositoryList(
+                    server.endpoint().to_string(),
+                ));
+            }
+        }
+        ScrapeClient::new(self.limits, self.redirects)
+    }
+    /// Redirect policy for all requests in the plan.
+    pub fn redirects(&self) -> RedirectPolicy {
+        self.redirects
+    }
     /// Replace the repository inclusion and exclusion policy.
     pub fn with_selection(mut self, selection: RepositorySelection) -> Self {
         self.selection = selection;
@@ -171,15 +216,18 @@ impl ScrapeOptions {
 }
 
 /// Initial builder state: options can be set and the server list can be supplied.
+#[derive(Debug)]
 pub struct WithoutServers {
     options: ScrapeOptions,
 }
 /// Builder state with a fixed server list; options can still change before validation.
+#[derive(Debug)]
 pub struct WithServers {
     servers: Vec<Server>,
     options: ScrapeOptions,
 }
 /// Validated, immutable state with a reusable HTTP client and shared request budget.
+#[derive(Debug)]
 pub struct ValidatedAndReady {
     plan: ValidatedScrapePlan,
     client: ScrapeClient,
@@ -187,40 +235,12 @@ pub struct ValidatedAndReady {
 
 /// Immutable plan whose options have been checked against these exact servers.
 /// No Deserialize implementation can manufacture this proof.
+#[derive(Debug)]
 pub struct ValidatedScrapePlan {
     servers: Vec<Server>,
     options: ScrapeOptions,
 }
 impl ValidatedScrapePlan {
-    fn new(servers: Vec<Server>, options: ScrapeOptions) -> Result<Self, ScrapeError> {
-        if servers.is_empty() {
-            return Err(ConfigurationError {
-                field: "servers",
-                reason: "at least one server is required".into(),
-            }
-            .into());
-        }
-        let limit = options.limits.repository_count().get();
-        let configured = options.selection.configured_count();
-        if configured > limit {
-            return Err(ScrapeError::RepositoryLimit {
-                actual: configured,
-                limit,
-            });
-        }
-        let effective = options.selection.resolve([]);
-        if effective.is_empty() {
-            if let Some(server) = servers
-                .iter()
-                .find(|s| s.backend_type() == ServerBackendType::S3)
-            {
-                return Err(ScrapeError::EmptyRepositoryList(
-                    server.endpoint().to_string(),
-                ));
-            }
-        }
-        Ok(Self { servers, options })
-    }
     /// Servers in configuration order, which is also the result order.
     pub fn servers(&self) -> &[Server] {
         &self.servers
@@ -261,6 +281,8 @@ impl ValidatedScrapePlan {
 ///     .with_servers(vec![server]).validate()?.scrape().await;
 /// # Ok(()) }
 /// ```
+#[derive(Debug)]
+#[must_use]
 pub struct Scraper<State = WithoutServers> {
     state: State,
 }
@@ -347,8 +369,9 @@ impl Scraper<WithServers> {
     /// Returns a [`ScrapeError`] for an invalid configuration or failure to
     /// initialize the shared HTTP client.
     pub fn validate(self) -> Result<Scraper<ValidatedAndReady>, ScrapeError> {
-        let plan = ValidatedScrapePlan::new(self.state.servers, self.state.options)?;
-        let client = ScrapeClient::new(plan.options.limits.clone(), plan.options.redirects)?;
+        let WithServers { servers, options } = self.state;
+        let client = options.client_for(&servers)?;
+        let plan = ValidatedScrapePlan { servers, options };
         // Options are moved into the proof; the ready state exposes no setters.
         Ok(Scraper {
             state: ValidatedAndReady { plan, client },
@@ -371,11 +394,13 @@ impl Scraper<ValidatedAndReady> {
     /// admission. There is no separate whole-run deadline.
     pub async fn scrape(&self) -> Vec<ScrapedServer> {
         let options = &self.state.plan.options;
-        let mut results: Vec<_> = stream::iter(0..self.state.plan.servers.len())
+        let servers = &self.state.plan.servers;
+        // Stream indices to keep the future Send when callers spawn a scrape.
+        let mut results: Vec<_> = stream::iter(0..servers.len())
             .map(|index| async move {
                 (
                     index,
-                    self.state.plan.servers[index]
+                    servers[index]
                         .scrape_with(&self.state.client, options)
                         .await,
                 )

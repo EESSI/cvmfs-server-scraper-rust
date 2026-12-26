@@ -9,6 +9,41 @@ increment the minor version; compatible changes increment the patch version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Security
+
+- Required `serde_json` 1.0.157 or newer for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html).
+- Required `url` 2.5.9 or newer for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html). Both dependency minimums apply to downstream applications as well as this repository.
+- Pinned external GitHub Actions to release commits and disabled credential persistence on every checkout.
+
+### Breaking changes
+
+- Replaced unmaintained Chrono ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)) with Jiff. Date conversions now return `cvmfs_server_scraper::Timestamp`. Use `as_second()` for Unix seconds. The wire representations of server dates and manifest timestamps are unchanged.
+- Rejected address fields set to `null`, ambiguous URL forms that normalize to a different origin or hide paths, and signed GeoAPI positions. See the [0.1.x migration guide](README.md#migrating-from-01x).
+
+### Added
+
+- Added `ScrapedServer::into_result()` to retain the original `FailedServer` and its error chain. Check `repository_outcome()` separately for partial, failed or empty collections.
+- Added `ScrapeOptions::redirects()`, public error documentation and automated checks for undocumented or unreachable public APIs. The default test suite now compiles the README examples.
+
+### Fixed
+
+- Kept ambiguous time zones as text. Recognized numeric offsets and UTC/GMT dates produce UTC instants, including GNU dates with space-padded days.
+- Applied the GeoAPI 16 KiB hard limit while downloading, even with a larger configured response limit.
+- Removed redundant copies from discovery, single-server validation, serialization and URL handling. Successful repository lookups now use binary search.
+
+### Deprecated
+
+- Use `Option<ReportedTimestamp>` for optional dates and `as_str()` for borrowed text.
+- Replace `into_report()` with `into_result()`, and `get_failed_server()` with `into_failed_server()`.
+- Replace `map_response_order_to_geoapi_hostnames()` with `ordering().ordered_hosts()` and `output()` with application-controlled debug formatting.
+
+### Changed
+
+- Updated the lockfile, narrowed the futures dependency to `futures-util`, and upgraded Tokio to 1.55.0, `rstest` to 0.29.1, `cargo-audit` to 0.23.0 and `cargo-llvm-cov` to 0.9.4. Rust 1.88 remains supported.
+- Updated the disposable integration testbed to [CVMFS 2.14.2](https://github.com/cvmfs/cvmfs/releases/tag/cvmfs-2.14.2).
+
 ## [0.1.1] - 2026-11-05
 
 ### Security

@@ -122,6 +122,11 @@
 //! [`Manifest`] preserves binary signatures without authenticating them.
 //! [`RepositoryManifest`] records agreement with the requested repository name,
 //! not publisher authorization; an absent name remains explicitly unspecified.
+// Keep the user-facing examples in the test suite without duplicating the README on docs.rs.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 mod constants;
 mod errors;
 mod models;
@@ -134,6 +139,7 @@ pub use errors::{
     CVMFSScraperError, ConfigurationError, GenericError, HostnameError, ManifestError,
     RepositoryNameError, ScrapeError,
 };
+pub use jiff::Timestamp;
 pub use models::*;
 pub use scraper::{
     GeoapiHosts, GeoapiProbe, RepositorySelection, ScrapeOptions, Scraper, ScraperCommon,

@@ -2,84 +2,58 @@
 
 This Rust library fetches CVMFS repository indexes, manifests, status files, server metadata, and GeoAPI responses. Domain values validate at input boundaries, HTTP work has explicit resource limits, and results distinguish backend assumptions and optional probe failures.
 
-## Version 0.1.1 — 2026-11-05
+## Version 0.2.0 — 2026-12-26
 
-Version 0.1.1 updates dependencies and resolves six RustSec vulnerability findings in the locked TLS dependencies, including CVE-2026-111943, plus a Tokio I/O safety advisory. It requires **Rust 1.88 or newer** and preserves the 0.1.0 API. See the [release notes](Changelog.md#011---2026-11-05). Users upgrading from 0.0.7 should also follow the [migration guide](#migrating-from-007) for the API and serialization changes introduced in 0.1.0.
+Version 0.2.0 returns Jiff timestamps, preserves typed server failures and tightens input validation. It requires **Rust 1.88 or newer**. See the [release notes](https://github.com/EESSI/cvmfs-server-scraper-rust/releases/tag/v0.2.0) and [migration guide for 0.1.x](#migrating-from-01x). Upgrading from 0.0.7 also requires the [0.0.7 migration steps](#migrating-from-007).
 
-Starting with 0.1.0, compatible changes use patch releases; breaking API changes use a new minor version while the crate remains pre-1.0.
+While the crate is pre-1.0, breaking API changes increment the minor version and compatible changes increment the patch version.
 
 ## Installation
 
-Add the library to your `Cargo.toml`:
+Add these dependencies to run the example with Tokio.
 
 ```toml
 [dependencies]
-cvmfs_server_scraper = "0.1.1"
+cvmfs_server_scraper = "0.2.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-When upgrading an application with an existing lockfile, refresh the TLS dependencies too:
+After updating an existing application's manifest, refresh its lockfile and check the dependency versions it actually uses.
 
 ```sh
-cargo update -p cvmfs_server_scraper -p rustls -p rustls-webpki -p webpki-root-certs
+cargo update -p cvmfs_server_scraper -p serde_json -p url
+cargo audit
 ```
 
-The patched minimum versions are `rustls` 0.23.46, `rustls-webpki` 0.103.16, and `webpki-root-certs` 1.0.10. This library's lockfile does not constrain downstream applications; check your application's resolved dependencies with `cargo audit`.
+This release requires `serde_json` 1.0.157 and `url` 2.5.9 or newer. The [changelog](Changelog.md#020---2026-12-26) lists the corresponding RustSec advisories.
 
 ## Usage
 
-```rust
-use cvmfs_server_scraper::*;
+A single scrape can return both successful repositories and individual repository failures. Use `into_result()?` to propagate a failure that prevented collection. Check the report separately for incomplete results.
+
+```rust,no_run
+use cvmfs_server_scraper::{ScrapeOptions, Server, ServerBackendType, ServerType};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let servers = vec![
-        Server::new(
-            ServerType::Stratum1,
-            ServerBackendType::AutoDetect,
-            "http://aws-eu-central-s1.eessi.science".parse()?,
-        ),
-        Server::new(
-            ServerType::SyncServer,
-            ServerBackendType::S3,
-            "http://aws-eu-west-s1-sync.eessi.science".parse()?,
-        ),
-    ];
-    let selection = RepositorySelection::discover(
-        ["software.eessi.io".parse()?, "dev.eessi.io".parse()?],
-        ["riscv.eessi.io".parse()?],
+    let server = Server::new(
+        ServerType::Stratum1,
+        ServerBackendType::CVMFS,
+        "http://azure-us-east-s1.eessi.science".parse()?,
     );
-    let scraper = Scraper::new()
-        .repository_selection(selection)
-        .with_servers(servers)
-        .validate()?;
-
-    for result in scraper.scrape().await {
-        match result {
-            ScrapedServer::Collected(server) => {
-                println!("{server}: {:?}", server.repository_outcome());
-                for repo in server.repositories() {
-                    println!("{}: revision {}", repo.name(), repo.revision());
-                }
-                for failure in server.failed_repositories() {
-                    eprintln!("{}: {}", failure.name(), failure.error());
-                }
-                if let GeoapiOutcome::Failed(error) = server.geoapi() {
-                    eprintln!("GeoAPI: {error}");
-                }
-                if let OptionalFetch::Failed(error) = server.contact() {
-                    eprintln!("Contact metadata: {error}");
-                }
-            }
-            ScrapedServer::Failed(server) => {
-                eprintln!("{}: {}", server.hostname(), server.error());
-            }
-        }
+    let report = server.scrape(ScrapeOptions::default()).await.into_result()?;
+    println!("{report}: {:?}", report.repository_outcome());
+    for repo in report.repositories() {
+        println!("{}: revision {}", repo.name(), repo.revision());
+    }
+    for failure in report.failed_repositories() {
+        eprintln!("{}: {}", failure.name(), failure.error());
     }
     Ok(())
 }
 ```
 
-Applications using `#[tokio::main]` should enable Tokio's `macros` and runtime features in their own Cargo manifest. This library enables only the Tokio features its implementation needs.
+For repeated runs or multiple servers, build a reusable [`Scraper`](https://docs.rs/cvmfs_server_scraper/0.2.0/cvmfs_server_scraper/#example-scrape-several-servers). It shares connections and limits the total number of in-flight requests.
 
 ## Repository selection and backends
 
@@ -141,7 +115,7 @@ fn options() -> Result<ScrapeOptions, ConfigurationError> {
 }
 ```
 
-Timeouts must be positive and at most one hour; concurrency is 1–1024, response limits 1 byte–64 MiB, and repository limits 1–100,000. Manifest parsing additionally has a hard 1 MiB bound, and GeoAPI parsing a hard 16 KiB bound. A smaller configured limit is honored. Scraper configuration checks the effective selection and configured list sizes before any requests.
+Timeouts must be positive and at most one hour; concurrency is 1–1024, response limits 1 byte–64 MiB, and repository limits 1–100,000. Manifest and GeoAPI responses also have hard limits of 1 MiB and 16 KiB respectively, enforced during download and parsing. A smaller configured limit is honored. Scraper configuration checks the effective selection and configured list sizes before any requests.
 
 ## Manifest and time semantics
 
@@ -150,6 +124,32 @@ Timeouts must be positive and at most one hour; concurrency is 1–1024, respons
 Use `Manifest::from_bytes` for network/file contents. `signature().as_bytes()` (after handling the Option) preserves the exact bytes after the separator, including the checksum line and binary signature. Signatures are not verified. No result type claims cryptographic verification or publisher authorization.
 
 `Manifest::bind_to_repository` rejects a conflicting repository name. `RepositoryManifest` cannot be deserialized or constructed through public fields; its identity is `Matched` when N agrees, or `Unspecified` when the protocol-optional N field is absent. `ReportedTimestamp` retains original text and exposes a parsed UTC instant only for recognized, offset-aware formats. Unknown/localized zone names remain unparsed instead of being silently interpreted as UTC.
+
+## Migrating from 0.1.x
+
+The return type of `datetime()` and `try_into_datetime()` changes from Chrono's `DateTime<Utc>` to Jiff's `Timestamp`, re-exported as `cvmfs_server_scraper::Timestamp`. The existing `Option` and `Result` wrappers remain. Use `as_second()` for Unix seconds and `to_string()` for UTC text ending in `Z`. Manifest timestamps still serialize as unsigned seconds. `ReportedTimestamp` still serializes as the original server string, including when its zone cannot be resolved.
+
+```rust
+use cvmfs_server_scraper::{ReportedTimestamp, Timestamp};
+
+let observed = ReportedTimestamp::new("Fri, 21 Jun 2024 17:40:02 +0200".into());
+let instant: Timestamp = observed.try_into_datetime().unwrap();
+assert_eq!(instant.to_string(), "2024-06-21T15:40:02Z");
+assert_eq!(instant.as_second(), 1_718_984_402);
+```
+
+The following compatibility helpers are deprecated in 0.2.0.
+
+| Previous API | Recommended replacement |
+| --- | --- |
+| `MaybeRfc2822DateTime` | `Option<ReportedTimestamp>` distinguishes missing data from present, unparsed text |
+| `ScrapedServer::into_report()` | `into_result()` returns the original `FailedServer` on error, including the endpoint and typed cause |
+| `get_failed_server()` | `as_failed_server()` borrows a failure and `into_failed_server()` takes ownership |
+| `query.map_response_order_to_geoapi_hostnames()` | `query.ordering().ordered_hosts()` yields borrowed hosts. Use `.cloned().collect::<Vec<_>>()` for an owned list |
+| `to_str()` on hostnames, repository names or hex strings | `as_str()` |
+| `output()` | Format with `{value:#?}` through the application's own logger or output stream |
+
+Supply one non-null address field in server JSON. Omit unused fields entirely. Use a literal HTTP(S) origin with a canonical host and optional port. Empty credentials, empty ports, escaped hosts, normalized paths and abbreviated IPv4 addresses are rejected. GeoAPI IDs must use unsigned decimal digits without a leading plus sign.
 
 ## Migrating from 0.0.7
 
@@ -164,7 +164,7 @@ Version 0.1.0 introduces the following breaking API changes from 0.0.7:
 | Public populated-server/repository fields | Read-only accessor methods |
 | `ScrapedServer::Populated(Box<PopulatedServer>)` | `ScrapedServer::Collected(Box<ServerReport>)`; a report may contain partial results or no successful repositories |
 | `is_ok()`, `is_failed()`, `is_populated()` | Removed; match `ScrapedServer`, then inspect `ServerReport::repository_outcome()` and optional probes |
-| `as_populated_server()`, `into_populated_server()`, `get_populated_server()` | `as_report()` or `into_report()` retrieves a report regardless of its outcomes |
+| `as_populated_server()`, `into_populated_server()`, `get_populated_server()` | `as_report()` or `into_result()` retrieves a report regardless of its outcomes |
 | `backend_detected: ServerBackendType` | `backend(): BackendResolution`, including an explicit assumption state |
 | `metadata.administrator` and other contact fields | `contact(): OptionalFetch<ContactMetadata>` |
 | `manifest.s`, `.d`, `.b`, `.n` | `revision()`, `ttl()`, `catalog_size()`, `repository_name()` with typed values |
@@ -178,7 +178,7 @@ Version 0.1.0 introduces the following breaking API changes from 0.0.7:
 
 Error enums now retain endpoint context and underlying causes, so consumers matching error variants must update those matches. Serialized repository results nest the requested name, parsed manifest, and identity outcome inside `RepositoryManifest`; consumers of the old repository JSON layout must update their readers.
 
-The result names and generic predicates are changed deliberately so existing callers must choose how to handle partial, failed, and empty collections. `Collected` and `into_report()` indicate the presence of a report, not successful repository fetches. `as_failed_server()` and `into_failed_server()` remain available only for failures before repository collection; an `AllFailed` report is still `Collected` and retains every repository error. Do not treat `as_failed_server().is_none()` as a health check.
+The result names and generic predicates are changed deliberately so existing callers must choose how to handle partial, failed, and empty collections. Both `Collected` and an `Ok` from `into_result()` indicate that a report exists. Check its repository outcome before assuming any fetch succeeded. `as_failed_server()` and `into_failed_server()` remain available only for failures before repository collection; an `AllFailed` report is still `Collected` and retains every repository error. Do not treat `as_failed_server().is_none()` as a health check.
 
 ### Configuration and identity
 
@@ -198,7 +198,7 @@ use cvmfs_server_scraper::Manifest;
 fn legacy_observation(manifest: &Manifest) -> Result<(i32, i64), Box<dyn std::error::Error>> {
     let revision = i32::try_from(manifest.revision().get())?;
     let timestamp = manifest.published_at().ok_or("publication timestamp is missing")?;
-    Ok((revision, timestamp.datetime()?.timestamp()))
+    Ok((revision, timestamp.datetime()?.as_second()))
 }
 ```
 
@@ -208,7 +208,7 @@ Consumers must also preserve partial results at their own boundary: collecting c
 
 ### Other compatibility types
 
-`MaybeRfc2822DateTime` remains available with private storage and a `new(Option<String>)` constructor for compatibility; new models avoid nested optional strings. `HexString` remains available for general hex data, but manifests use algorithm-aware digest types. JSON deserialization routes through validating constructors, including owned values and escaped strings. Scrape plans, bound repository results, and query results intentionally do not implement Deserialize. Deserializing a GeoapiOrdering reruns its relationship validation.
+The deprecated `MaybeRfc2822DateTime` wrapper remains available for compatibility. `HexString` remains available for general hex data, but manifests use algorithm-aware digest types. JSON deserialization routes through validating constructors, including owned values and escaped strings. Scrape plans, bound repository results, and query results intentionally do not implement Deserialize. Deserializing a GeoapiOrdering reruns its relationship validation.
 
 ## Development
 

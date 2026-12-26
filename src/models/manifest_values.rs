@@ -1,17 +1,20 @@
 use crate::ManifestError;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 macro_rules! unsigned_value {
-    ($name:ident, $inner:ty) => {
+    ($name:ident, $inner:ty, $docs:literal) => {
+        #[doc = $docs]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name($inner);
         impl $name {
+            /// Construct a value in the protocol’s native units.
             pub const fn new(value: $inner) -> Self {
                 Self(value)
             }
+            /// The unsigned value reported by the manifest.
             pub const fn get(self) -> $inner {
                 self.0
             }
@@ -29,25 +32,41 @@ macro_rules! unsigned_value {
         }
     };
 }
-unsigned_value!(Revision, u64);
-unsigned_value!(CatalogSize, u64);
-unsigned_value!(CatalogTtl, u32);
-unsigned_value!(UnixTimestamp, u64);
+unsigned_value!(
+    Revision,
+    u64,
+    "Repository revision number, including revision zero."
+);
+unsigned_value!(CatalogSize, u64, "Root catalog size in bytes.");
+unsigned_value!(CatalogTtl, u32, "Root catalog time to live in seconds.");
+unsigned_value!(
+    UnixTimestamp,
+    u64,
+    "Seconds since the Unix epoch as reported by the manifest."
+);
 impl UnixTimestamp {
-    pub fn datetime(self) -> Result<DateTime<Utc>, ManifestError> {
+    /// Convert the reported Unix seconds into a UTC instant.
+    ///
+    /// # Errors
+    /// Rejects values beyond the supported range of [`Timestamp`].
+    pub fn datetime(self) -> Result<Timestamp, ManifestError> {
         i64::try_from(self.0)
             .ok()
-            .and_then(|s| DateTime::from_timestamp(s, 0))
+            .and_then(|s| Timestamp::from_second(s).ok())
             .ok_or_else(|| {
                 ManifestError::ParseError('T', "timestamp is outside the datetime range".into())
             })
     }
 }
 
+/// Digest algorithm encoded by a CVMFS content hash suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HashAlgorithm {
+    /// SHA-1, represented without a suffix.
     Sha1,
+    /// RIPEMD-160.
     Rmd160,
+    /// SHAKE-128 with 20 bytes of output.
     Shake128,
 }
 
@@ -59,12 +78,15 @@ pub struct ContentHash {
     digest: [u8; 20],
 }
 impl ContentHash {
+    /// Construct a digest from exactly 20 bytes and its algorithm.
     pub fn new(algorithm: HashAlgorithm, digest: [u8; 20]) -> Self {
         Self { algorithm, digest }
     }
+    /// The algorithm indicated by the digest text.
     pub fn algorithm(&self) -> HashAlgorithm {
         self.algorithm
     }
+    /// Borrow the decoded digest bytes.
     pub fn digest(&self) -> &[u8; 20] {
         &self.digest
     }
@@ -126,10 +148,12 @@ impl From<ContentHash> for String {
     }
 }
 
+/// The manifest’s 16-byte root path MD5 value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RootPathMd5([u8; 16]);
 impl RootPathMd5 {
+    /// Borrow the decoded digest bytes.
     pub fn digest(&self) -> &[u8; 16] {
         &self.0
     }

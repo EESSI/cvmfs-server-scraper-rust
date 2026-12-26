@@ -1,3 +1,4 @@
+//! Domain validation, deserialization and representation invariants.
 use cvmfs_server_scraper::*;
 use rstest::rstest;
 use serde_json::json;
@@ -85,6 +86,16 @@ fn repository_names_roundtrip_owned_and_escaped_json() {
 #[case::whitespace(" http://example.org")]
 #[case::control("http://exam\nple.org")]
 #[case::invalid_dns_label("https://-example.org")]
+#[case::empty_credentials("https://@example.org")]
+#[case::empty_port("https://example.org:")]
+#[case::implicit_authority("https:example.org")]
+#[case::delimiter_in_path("https:example.org/path://other.org")]
+#[case::extra_slashes("https:///example.org")]
+#[case::normalized_path("https://example.org/dir/..")]
+#[case::escaped_component("https://example.org/%2e")]
+#[case::backslash(r"https://example.org\")]
+#[case::escaped_host("https://%65xample.org")]
+#[case::short_ipv4("http://127.1")]
 fn endpoint_validation_cannot_be_bypassed_by_serde(#[case] value: &str) {
     assert!(value.parse::<ServerEndpoint>().is_err());
     assert!(serde_json::from_value::<ServerEndpoint>(json!(value)).is_err());
@@ -92,6 +103,7 @@ fn endpoint_validation_cannot_be_bypassed_by_serde(#[case] value: &str) {
 #[rstest]
 #[case::ipv4("http://127.0.0.1:12345", "127.0.0.1")]
 #[case::https("https://example.org:8443", "example.org")]
+#[case::uppercase("HTTPS://Example.org/", "example.org")]
 #[case::ipv6("http://[::1]:12345", "[::1]")]
 #[case::idna("https://bücher.example", "xn--bcher-kva.example")]
 fn endpoints_support_explicit_ports_tls_and_ipv6(#[case] text: &str, #[case] host: &str) {
@@ -126,6 +138,8 @@ fn server_configuration_accepts_legacy_and_explicit_addresses(
 
 #[rstest]
 #[case::both(json!({"hostname":"example.org", "endpoint":"http://example.org"}))]
+#[case::null_hostname(json!({"hostname":null, "endpoint":"http://example.org"}))]
+#[case::null_endpoint(json!({"hostname":"example.org", "endpoint":null}))]
 #[case::missing(json!({}))]
 #[case::hostname_with_scheme(json!({"hostname":"https://example.org"}))]
 #[case::hostname_with_port(json!({"hostname":"example.org:8443"}))]
@@ -285,6 +299,9 @@ fn repository_binding_checks_identity_and_preserves_missing_claims() {
 fn timestamps_preserve_unknown_zones_and_convert_known_offsets() {
     for raw in [
         "Fri Jun 21 17:40:02 CEST 2024",
+        "Fri, 21 Jun 2024 17:40:02 CEST",
+        "Fri, 21 Jun 2024 17:40:02 XYZ",
+        "Fri, 21 Jun 2024 17:40:02 CST",
         "localized date",
         "Fri Jun 21 17:40:02 2024",
     ] {
@@ -302,11 +319,14 @@ fn timestamps_preserve_unknown_zones_and_convert_known_offsets() {
         "Fri Jun 21 17:40:02 GMT 2024",
         "Fri Jun 21 19:40:02 +0200 2024",
         "Fri, 21 Jun 2024 19:40:02 +0200",
+        "Fri, 21 Jun 2024 19:40:02 +0200 (CEST)",
+        "Fri, 21 Jun 2024 17:40:02 UTC",
+        "Fri, 21 Jun 2024 17:40:02 GMT",
     ] {
         let timestamp = ReportedTimestamp::new(raw.into());
         assert_eq!(
-            timestamp.datetime().unwrap().to_rfc3339(),
-            "2024-06-21T17:40:02+00:00"
+            timestamp.datetime().unwrap().to_string(),
+            "2024-06-21T17:40:02Z"
         );
     }
 }
@@ -331,7 +351,7 @@ fn geoapi_ordering_converts_one_based_ids_and_validates_the_permutation() {
         ordering
     );
     for invalid in [
-        "0,1,2", "1,1,2", "1,2,4", "1,2", "1,2,3,4", "", "1,-1,3", "1,wat,3",
+        "0,1,2", "1,1,2", "1,2,4", "1,2", "1,2,3,4", "", "1,-1,3", "1,wat,3", "1,+2,3",
     ] {
         assert!(
             GeoapiOrdering::from_response(hosts(), invalid).is_err(),
@@ -419,8 +439,8 @@ fn optional_manifest_fields_survive_parsing_and_serde(
             .unwrap()
             .datetime()
             .unwrap()
-            .to_rfc3339(),
-        "2024-06-21T15:40:02+00:00"
+            .to_string(),
+        "2024-06-21T15:40:02Z"
     );
     assert_eq!(
         serde_json::from_value::<Manifest>(json!(parsed)).unwrap(),
@@ -463,13 +483,10 @@ fn explicit_manifest_flags_are_not_confused_with_presence(
 
 #[rstest]
 #[case::absent(None, Ok(None))]
-#[case::utc(
-    Some("Fri Jun 21 17:40:02 UTC 2024"),
-    Ok(Some("2024-06-21T17:40:02+00:00"))
-)]
+#[case::utc(Some("Fri Jun 21 17:40:02 UTC 2024"), Ok(Some("2024-06-21T17:40:02Z")))]
 #[case::offset(
     Some("Fri, 21 Jun 2024 19:40:02 +0200"),
-    Ok(Some("2024-06-21T17:40:02+00:00"))
+    Ok(Some("2024-06-21T17:40:02Z"))
 )]
 #[case::unresolved_zone(Some("Fri Jun 21 17:40:02 CEST 2024"), Err(()))]
 #[case::empty(Some(""), Err(()))]
@@ -477,10 +494,11 @@ fn compatibility_timestamps_preserve_absent_parsed_and_unresolved_states(
     #[case] raw: Option<&str>,
     #[case] expected: Result<Option<&str>, ()>,
 ) {
+    #[expect(deprecated, reason = "exercise the legacy timestamp wrapper")]
     let timestamp = MaybeRfc2822DateTime::new(raw.map(str::to_owned));
     let parsed = timestamp
         .try_into_datetime()
-        .map(|instant| instant.map(|instant| instant.to_rfc3339()))
+        .map(|instant| instant.map(|instant| instant.to_string()))
         .map_err(|_| ());
     assert_eq!(parsed, expected.map(|instant| instant.map(str::to_owned)));
     assert_eq!(timestamp.is_some(), raw.is_some());
@@ -488,10 +506,9 @@ fn compatibility_timestamps_preserve_absent_parsed_and_unresolved_states(
     assert_eq!(timestamp.as_ref().map(ReportedTimestamp::as_str), raw);
     assert_eq!(timestamp.to_string(), raw.unwrap_or_default());
     assert_eq!(serde_json::to_value(&timestamp).unwrap(), json!(raw));
-    assert_eq!(
-        serde_json::from_value::<MaybeRfc2822DateTime>(json!(raw)).unwrap(),
-        timestamp
-    );
+    #[expect(deprecated, reason = "check legacy deserialization")]
+    let restored = serde_json::from_value::<MaybeRfc2822DateTime>(json!(raw)).unwrap();
+    assert_eq!(restored, timestamp);
 }
 
 #[rstest]
@@ -554,4 +571,36 @@ fn geoapi_bounds_apply_to_direct_parsing_and_deserialization() {
 fn general_hex_validation_also_applies_during_deserialization(#[case] text: &str) {
     assert!(HexString::new(text).is_err());
     assert!(serde_json::from_value::<HexString>(json!(text)).is_err());
+}
+
+#[test]
+fn timestamp_text_and_instant_have_distinct_serializations() {
+    let raw = "Fri, 21 Jun 2024 19:40:02 +0200";
+    let reported = ReportedTimestamp::new(raw.into());
+    let instant: Timestamp = reported.try_into_datetime().unwrap();
+    assert_eq!(json!(reported), raw);
+    assert_eq!(json!(instant), "2024-06-21T17:40:02Z");
+    assert_eq!(
+        UnixTimestamp::new(instant.as_second().try_into().unwrap())
+            .datetime()
+            .unwrap(),
+        instant
+    );
+}
+
+#[test]
+fn gnu_dates_with_space_padded_days_match_rfc_dates() {
+    let expected = ReportedTimestamp::new("Mon, 3 Jun 2024 10:40:02 +0200".into())
+        .try_into_datetime()
+        .unwrap();
+    for text in [
+        "Mon Jun  3 08:40:02 UTC 2024",
+        "Mon Jun  3 01:40:02 -0700 2024",
+    ] {
+        assert_eq!(
+            ReportedTimestamp::new(text.into()).datetime(),
+            Some(expected),
+            "{text}"
+        );
+    }
 }

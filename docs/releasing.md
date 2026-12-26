@@ -16,7 +16,7 @@ No long-lived crates.io token is required in GitHub secrets.
 
 ## One-time maintainer setup
 
-Before pushing the first tag that includes this workflow:
+When setting up a publisher or rotating the authentication action, verify the following settings.
 
 1. Have an EESSI administrator add
    `rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9`
@@ -53,14 +53,15 @@ The crate already exists on crates.io, so no initial manual publish is needed.
 3. Run the documented development checks and `cargo publish --locked --dry-run
    --registry crates-io`. Merge the release preparation PR and wait for CI on
    `main` to pass, including the CVMFS testbed checks.
-4. Create and push a signed tag on the release commit. For example, for a prepared
-   `0.0.8` release:
+4. Create and push a signed tag on the release commit. For a prepared
+   `0.2.0` release, first confirm that the local commit matches the tested SHA.
 
    ```sh
    git switch main
    git pull --ff-only origin main
-   git tag -s v0.0.8 -m "Release 0.0.8"
-   git push origin v0.0.8
+   git tag -s v0.2.0 -m "Release 0.2.0"
+   git verify-tag v0.2.0
+   git push origin refs/tags/v0.2.0
    ```
 
 5. Watch **Actions → Publish to crates.io**, approve the environment deployment
@@ -72,10 +73,8 @@ second time. A tag/version mismatch fails before publishing authentication.
 
 ## Existing tags and retries
 
-Versions `v0.0.1` through `v0.0.7` already exist as Git tags and are published on
-crates.io. Adding this workflow does not replay those tags or republish them.
-Create the next release tag from a commit that includes the workflow; do not move
-or recreate an existing release tag.
+Check the remote tags and the published versions on crates.io first. Create each
+release tag once, on the tested commit. Never move or recreate a published tag.
 
 If a run fails before uploading the crate, correct any external setup problem
 and rerun the failed jobs for that tag. If the upload may have succeeded, check

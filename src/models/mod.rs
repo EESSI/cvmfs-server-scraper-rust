@@ -9,7 +9,13 @@ mod servers;
 
 pub(crate) use cvmfs_published::MAX_MANIFEST_BYTES;
 pub use cvmfs_published::{Manifest, RepositoryIdentity, RepositoryManifest, SignatureBytes};
-pub use generic::{HexString, Hostname, MaybeRfc2822DateTime, ReportedTimestamp, RepositoryName};
+#[expect(
+    deprecated,
+    reason = "expose the compatibility type through the crate root"
+)]
+pub use generic::MaybeRfc2822DateTime;
+pub use generic::{HexString, Hostname, ReportedTimestamp, RepositoryName};
+pub(crate) use geoapi::MAX_GEOAPI_BYTES;
 pub use geoapi::{
     GeoapiHostId, GeoapiOrdering, GeoapiOutcome, GeoapiServerQuery, GeoapiSkipReason,
 };

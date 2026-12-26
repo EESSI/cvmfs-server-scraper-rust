@@ -23,11 +23,11 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       CVMFS_TESTBED_STATE: ${{ github.workspace }}/.cvmfs-testbed
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Keep the CLI at a known path so diagnostics also work if setup fails.
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: terjekv/cvmfs-testbed
           ref: 0d67397762932c3e8e15a5b824605bd6715a0daf
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
-      - uses: actions/cache@v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -49,13 +49,13 @@ jobs:
         with:
           state-directory: ${{ env.CVMFS_TESTBED_STATE }}
           runtime: docker
-          cvmfs-version: '2.14.1'
+          cvmfs-version: '2.14.2'
       - name: Test real CVMFS servers and failure recovery
         run: cargo test --locked --test testbed -- --ignored --test-threads=1 --nocapture
       - name: Collect diagnostics
         if: always()
         run: .testbed-action/bin/cvmfs-testbed logs --output artifacts/testbed
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: testbed-logs

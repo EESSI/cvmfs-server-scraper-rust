@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, str::FromStr};
 
 /// Hard parser bound, also applied when Manifest::from_bytes is called directly.
-pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Exact bytes following the manifest separator, including the checksum line.
 /// Presence does not imply that the signature is valid or trusted.
@@ -221,7 +221,14 @@ impl Manifest {
     pub fn signature(&self) -> Option<&SignatureBytes> {
         self.signature.as_ref()
     }
-    /// Print debug metadata to stdout, showing only the signature's byte count.
+    /// Print the debug representation to standard output.
+    ///
+    /// # Panics
+    /// Panics if writing to standard output fails.
+    #[deprecated(
+        since = "0.2.0",
+        note = "use Debug formatting with your preferred output stream"
+    )]
     pub fn output(&self) {
         println!("{self:#?}");
     }
