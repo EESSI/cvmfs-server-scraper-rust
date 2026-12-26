@@ -1,7 +1,7 @@
 use crate::transport::ScrapeClient;
 use crate::{
-    ConfigurationError, Hostname, RedirectPolicy, RepositoryName, ScrapeError, ScrapeLimits,
-    ScrapedServer, Server, ServerBackendType, DEFAULT_GEOAPI_SERVERS,
+    ConfigurationError, Hostname, RedirectPolicy, RepositoryName, RequestTimeout, ScrapeError,
+    ScrapeLimits, ScrapedServer, Server, ServerBackendType, DEFAULT_GEOAPI_SERVERS,
 };
 use futures_util::{stream, StreamExt};
 use std::collections::BTreeSet;
@@ -50,26 +50,35 @@ impl RepositorySelection {
             exclude: exclude.into_iter().collect(),
         }
     }
+    /// Configured repositories expected even if discovery fails, in name order.
+    ///
+    /// In discovery mode this excludes ignored names. In only mode every
+    /// configured name is expected. An empty iterator means no explicit
+    /// expectations, not that the server has no repositories.
+    pub fn explicit_repositories(&self) -> impl Iterator<Item = &RepositoryName> {
+        let (names, excluded) = match self {
+            Self::Only { repositories } => (repositories, None),
+            Self::Discover { include, exclude } => (include, Some(exclude)),
+        };
+        names
+            .iter()
+            .filter(move |name| excluded.is_none_or(|set| !set.contains(*name)))
+    }
     pub(crate) fn resolve(
         &self,
         discovered: impl IntoIterator<Item = RepositoryName>,
     ) -> BTreeSet<RepositoryName> {
         match self {
             Self::Only { repositories } => repositories.clone(),
-            Self::Discover { include, exclude } => include
-                .iter()
+            Self::Discover { exclude, .. } => self
+                .explicit_repositories()
                 .cloned()
-                .chain(discovered)
-                .filter(|name| !exclude.contains(name))
+                .chain(
+                    discovered
+                        .into_iter()
+                        .filter(|name| !exclude.contains(name)),
+                )
                 .collect(),
-        }
-    }
-    fn has_explicit_names(&self) -> bool {
-        match self {
-            Self::Only { repositories } => !repositories.is_empty(),
-            Self::Discover { include, exclude } => {
-                include.iter().any(|name| !exclude.contains(name))
-            }
         }
     }
     fn configured_count(&self) -> usize {
@@ -165,7 +174,7 @@ impl ScrapeOptions {
                 limit,
             });
         }
-        if !self.selection.has_explicit_names() {
+        if self.selection.explicit_repositories().next().is_none() {
             if let Some(server) = servers
                 .iter()
                 .find(|s| s.backend_type() == ServerBackendType::S3)
@@ -393,6 +402,17 @@ impl Scraper<ValidatedAndReady> {
     /// when a server is admitted by the concurrency limit, not while it waits for
     /// admission. There is no separate whole-run deadline.
     pub async fn scrape(&self) -> Vec<ScrapedServer> {
+        self.scrape_with_server_timeout(self.state.plan.options.limits.server_timeout())
+            .await
+    }
+
+    /// Use a different per-server timeout for this call to [`Self::scrape`].
+    ///
+    /// Each server's clock starts on admission. Other request limits, the shared
+    /// pool and the shared request budget still apply. Concurrent calls can use
+    /// different timeouts without changing the validated plan. Completed results
+    /// remain available when a server runs out of time.
+    pub async fn scrape_with_server_timeout(&self, timeout: RequestTimeout) -> Vec<ScrapedServer> {
         let options = &self.state.plan.options;
         let servers = &self.state.plan.servers;
         // Stream indices to keep the future Send when callers spawn a scrape.
@@ -401,7 +421,7 @@ impl Scraper<ValidatedAndReady> {
                 (
                     index,
                     servers[index]
-                        .scrape_with(&self.state.client, options)
+                        .scrape_with(&self.state.client, options, timeout)
                         .await,
                 )
             })

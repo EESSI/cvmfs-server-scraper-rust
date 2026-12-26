@@ -54,14 +54,14 @@ The crate already exists on crates.io, so no initial manual publish is needed.
    --registry crates-io`. Merge the release preparation PR and wait for CI on
    `main` to pass, including the CVMFS testbed checks.
 4. Create and push a signed tag on the release commit. For a prepared
-   `0.2.0` release, first confirm that the local commit matches the tested SHA.
+   `0.2.1` release, first confirm that the local commit matches the tested SHA.
 
    ```sh
    git switch main
    git pull --ff-only origin main
-   git tag -s v0.2.0 -m "Release 0.2.0"
-   git verify-tag v0.2.0
-   git push origin refs/tags/v0.2.0
+   git tag -s v0.2.1 -m "Release 0.2.1"
+   git verify-tag v0.2.1
+   git push origin refs/tags/v0.2.1
    ```
 
 5. Watch **Actions → Publish to crates.io**, approve the environment deployment

@@ -9,6 +9,19 @@ increment the minor version; compatible changes increment the patch version.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+### Added
+
+- Added `ServerReport::combined_metadata()` for the legacy ten-field status page layout and `public_metadata()` for selective disclosure. The latter withholds administrator, email and custom data by default. Existing metadata accessors and serialization remain unchanged.
+- Added `RepositorySelection::explicit_repositories()` for monitoring the configured set after exclusions, independent of discovery.
+- Added `published_at_seconds()` on manifests and scraped repositories to distinguish absence, epoch zero and out-of-range values without a date-library dependency in callers. Repositories now also expose `catalog_size()` and `ttl()` directly.
+- Added `Scraper::scrape_with_server_timeout()` to vary the per-server budget between runs while sharing the validated plan, connections and request limits.
+
+### Changed
+
+- Updated the locked `proc-macro2` dependency to 1.0.109.
+
 ## [0.2.0] - 2026-12-26
 
 ### Security

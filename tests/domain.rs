@@ -604,3 +604,50 @@ fn gnu_dates_with_space_padded_days_match_rfc_dates() {
         );
     }
 }
+
+#[test]
+fn explicit_repositories_distinguish_expected_names_from_discovery() {
+    let names = || ["z.org", "a.org", "b.org", "a.org"].map(|name| name.parse().unwrap());
+    let configured = |selection: RepositorySelection| {
+        selection
+            .explicit_repositories()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        configured(RepositorySelection::only(names())),
+        ["a.org", "b.org", "z.org"]
+    );
+    assert_eq!(
+        configured(RepositorySelection::discover(
+            names(),
+            ["b.org".parse().unwrap()]
+        )),
+        ["a.org", "z.org"]
+    );
+    assert!(configured(RepositorySelection::discover(names(), names())).is_empty());
+    assert!(configured(RepositorySelection::default()).is_empty());
+}
+
+#[test]
+fn checked_publication_seconds_distinguish_missing_epoch_and_out_of_range() {
+    let parse = |field: &str| {
+        format!("{}{field}", manifest())
+            .parse::<Manifest>()
+            .unwrap()
+    };
+    assert_eq!(parse("").published_at_seconds().unwrap(), None);
+    assert_eq!(parse("T0").published_at_seconds().unwrap(), Some(0));
+    assert_eq!(
+        parse("T2208988800").published_at_seconds().unwrap(),
+        Some(2_208_988_800)
+    );
+    for seconds in [i64::MAX as u64, u64::MAX] {
+        let value = parse(&format!("T{seconds}"));
+        assert_eq!(value.published_at().unwrap().get(), seconds);
+        assert!(matches!(
+            value.published_at_seconds(),
+            Err(ManifestError::ParseError('T', _))
+        ));
+    }
+}

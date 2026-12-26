@@ -527,6 +527,15 @@ async fn optional_metadata_has_distinct_available_absent_and_failed_states() {
             .await
             .into_result()
             .unwrap();
+        let expected = serde_json::json!({
+            "schema_version": null, "cvmfs_version": null, "last_geodb_update": null,
+            "os_id": null, "os_version_id": null, "os_pretty_name": null, "organisation": null,
+            "administrator": (status == 200).then_some("operator"), "email": null, "custom": null
+        });
+        assert_eq!(
+            serde_json::to_value(populated.combined_metadata()).unwrap(),
+            expected
+        );
         match (status, populated.contact()) {
             (200, OptionalFetch::Available(metadata)) => {
                 assert_eq!(metadata.administrator.as_deref(), Some("operator"))
@@ -921,6 +930,9 @@ async fn result_accessors_and_server_metadata_remain_consistent() {
     );
     let repository = &populated.repositories()[0];
     assert_eq!(repository.revision().get(), 42);
+    assert_eq!(repository.published_at_seconds().unwrap(), None);
+    assert_eq!(repository.catalog_size().get(), 0);
+    assert_eq!(repository.ttl().get(), 900);
     assert_eq!(
         repository
             .last_snapshot()
@@ -1252,5 +1264,116 @@ async fn manifest_body_exactly_at_the_limit_is_accepted(#[case] chunked: bool) {
             .unwrap()
             .repository_outcome(),
         RepositoryOutcome::Complete
+    );
+}
+
+#[tokio::test]
+async fn metadata_views_preserve_status_keys_and_limit_public_contact_data() {
+    use serde_json::{json, to_value};
+    let fixture = Fixture::new(|path| {
+        if path.ends_with("repositories.json") {
+            Reply::ok(r#"{"schema":1,"repositories":[],"replicas":[{"name":"example.org"}],
+                "cvmfs_version":"2.14.2-1","last_geodb_update":"unresolved local date",
+                "os_id":"test","os_version_id":"9","os_pretty_name":"Test OS"}"#)
+        } else if path.ends_with("meta.json") {
+            Reply::ok(r#"{"organisation":"EESSI","administrator":"Private Admin","email":"private@example.org",
+                "custom":{"site":"OSL","tier":2,"online":true,"private":"secret","list":["secret"],"group":{"key":"secret"}}}"#)
+        } else { normal_reply(path) }
+    }).await;
+    let report = fixture
+        .server(ServerBackendType::CVMFS)
+        .scrape(ScrapeOptions::default())
+        .await
+        .into_result()
+        .unwrap();
+    let expected = json!({
+        "schema_version":1,"cvmfs_version":"2.14.2-1","last_geodb_update":"unresolved local date",
+        "os_id":"test","os_version_id":"9","os_pretty_name":"Test OS","organisation":"EESSI",
+        "administrator":null,"email":null,"custom":null
+    });
+    assert_eq!(to_value(report.public_metadata()).unwrap(), expected);
+    let mut selected = expected.clone();
+    selected["email"] = json!("private@example.org");
+    selected["custom"] = json!({"tier":2,"site":"OSL","online":true});
+    let view = report.public_metadata().with_email().with_custom_keys([
+        "site",
+        "tier",
+        "online",
+        "site",
+        "list",
+        "group",
+        "group.key",
+        "missing",
+    ]);
+    assert_eq!(to_value(&view).unwrap(), selected);
+    assert!(!format!("{view:?}").contains("secret"));
+
+    let mut no_os = expected;
+    no_os["administrator"] = json!("Private Admin");
+    for key in ["os_id", "os_version_id", "os_pretty_name"] {
+        no_os[key] = json!(null);
+    }
+    assert_eq!(
+        to_value(report.public_metadata().without_os().with_administrator()).unwrap(),
+        no_os
+    );
+    let OptionalFetch::Available(contact) = report.contact() else {
+        panic!("missing contact")
+    };
+    let mut legacy = to_value(report.metadata()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .extend(to_value(contact).unwrap().as_object().unwrap().clone());
+    assert_eq!(to_value(report.combined_metadata()).unwrap(), legacy);
+    assert_eq!(
+        to_value(report.combined_metadata().with_custom_keys(["site"])).unwrap()["custom"],
+        json!({"site": "OSL"})
+    );
+    assert_eq!(
+        to_value(
+            report
+                .public_metadata()
+                .with_custom_keys(["private.extra", "*", "list"])
+        )
+        .unwrap()["custom"],
+        json!(null)
+    );
+}
+
+#[tokio::test]
+async fn a_single_run_can_shorten_server_timeouts_and_reuse_the_same_plan() {
+    let gate = Arc::new(Semaphore::new(0));
+    let hold = gate.clone();
+    let fixture = Fixture::new(move |path| {
+        if path.ends_with("meta.json") {
+            Reply::ok(r#"{"organisation":"EESSI"}"#).gated(hold.clone())
+        } else {
+            normal_reply(path)
+        }
+    })
+    .await;
+    let scraper = Scraper::new()
+        .options(only(&["example.org"]))
+        .with_servers(vec![fixture.server(ServerBackendType::S3)])
+        .validate()
+        .unwrap();
+    let original = scraper.plan().options().limits().server_timeout();
+    let short = RequestTimeout::new(Duration::from_millis(500)).unwrap();
+    let timed = scraper.scrape_with_server_timeout(short).await;
+    let report = timed[0].as_report().unwrap();
+    assert_eq!(report.repository_outcome(), RepositoryOutcome::Complete);
+    assert!(matches!(
+        report.contact(),
+        OptionalFetch::Failed(ScrapeError::Timeout(_))
+    ));
+    assert_eq!(scraper.plan().options().limits().server_timeout(), original);
+    gate.add_permits(2);
+    let recovered = scraper.scrape().await;
+    let report = recovered[0].as_report().unwrap();
+    assert!(matches!(report.contact(), OptionalFetch::Available(_)));
+    assert_eq!(
+        serde_json::to_value(report.public_metadata()).unwrap()["organisation"],
+        "EESSI"
     );
 }

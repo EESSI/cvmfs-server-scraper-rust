@@ -110,6 +110,17 @@
 //! and [`GeoapiOutcome`] separately. Missing timestamps remain `None`; present but
 //! unrecognized date strings remain available through [`ReportedTimestamp`].
 //!
+//! # Monitoring and publication
+//!
+//! [`RepositorySelection::explicit_repositories`] lists the expected names before
+//! discovery. [`Scraper::scrape_with_server_timeout`] changes the per-server timeout
+//! for one run. [`PopulatedRepositoryOrReplica::published_at_seconds`] preserves
+//! missing timestamps separately from invalid observations.
+//!
+//! [`ServerReport::public_metadata`] lets callers choose contact fields for
+//! publication. [`ServerReport::combined_metadata`] includes **all** contact data
+//! in the legacy flat format. Both retain the original GeoDB timestamp text.
+//!
 //! # Resource limits and validation scope
 //!
 //! [`ScrapeLimits`] bounds concurrent work, repository counts, response sizes, and

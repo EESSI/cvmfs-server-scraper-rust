@@ -193,6 +193,18 @@ impl Manifest {
     pub fn published_at(&self) -> Option<UnixTimestamp> {
         self.t
     }
+    /// Publication time as checked Unix seconds. A missing `T` gives `Ok(None)`,
+    /// while an explicit zero is the Unix epoch.
+    ///
+    /// # Errors
+    /// Returns [`ManifestError::ParseError`] when the value is outside the
+    /// range accepted by [`UnixTimestamp::datetime`]. The original unsigned
+    /// value remains available through [`Self::published_at`].
+    pub fn published_at_seconds(&self) -> Result<Option<i64>, ManifestError> {
+        self.t
+            .map(|time| time.datetime().map(|instant| instant.as_second()))
+            .transpose()
+    }
     /// Root catalog time to live in seconds (`D`).
     pub fn ttl(&self) -> CatalogTtl {
         self.d
